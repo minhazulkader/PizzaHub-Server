@@ -1,4 +1,12 @@
 node_modules/
 dist/
-.env
+.env*
+!.env.example
 *.log
+
+# secrets / credentials (never commit)
+credentials.json
+service-account*.json
+id_rsa
+*.pem
+*.key
