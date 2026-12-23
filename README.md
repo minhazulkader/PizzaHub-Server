@@ -3,6 +3,51 @@
 All marketplace business APIs live here. Better Auth is **never** used in this
 package — authentication tokens are verified as JWTs via JWKS.
 
+## Links
+
+- Live website: TODO — update after deployment.
+- Client repository: https://github.com/minhazulkader/PizzaHub-Client
+- Server repository: https://github.com/minhazulkader/PizzaHub-Server
+
+## Features
+
+- JWT authentication middleware (`jose` + remote JWKS) with database-backed
+  role authorization and blocked-user enforcement on every protected route.
+- Public menu API with backend search, category/location filtering, price
+  sorting and pagination over approved items only.
+- Full menu lifecycle: vendor create/edit/delete with ownership checks,
+  ImgBB image upload, admin moderation (approve/reject/deactivate/delete),
+  and server-side enforcement of the Free plan's 3-active-item limit.
+- Order system: server-derived customer/vendor/item, duplicate-order and
+  future-date validation, atomic one-time vendor accept/reject, customer
+  pending-only cancellation, and a persisted status history per order.
+- Stripe Premium subscriptions: Checkout Session creation (recurring or
+  one-time price detected at runtime), signature-verified webhook handling,
+  idempotent transaction recording, and subscription activation/expiry driven
+  only by verified Stripe events.
+- Role dashboards' statistics endpoints (customer, vendor, admin), user
+  management (search/filter/block/unblock), and read-only transaction history.
+- Health check endpoint (`GET /api/health`) reporting database connectivity.
+
+## Tech Stack & Packages
+
+Runtime: Node.js, Express 5, TypeScript (ESM, `NodeNext`), MongoDB Node.js
+driver, `jose` (JWKS JWT verification), Stripe SDK, Multer (image uploads),
+Zod (validation), Helmet + CORS (security), dotenv.
+
+Dependencies (`dependencies` in `package.json`):
+
+- `express`, `cors`, `helmet`
+- `mongodb` (official Node.js driver)
+- `jose` (JWT verification via JWKS)
+- `stripe` (Checkout + webhooks)
+- `multer` (multipart image uploads to ImgBB)
+- `zod` (request validation), `dotenv` (environment config)
+
+Dev dependencies: `typescript`, `tsx` (dev runner), `eslint` +
+`typescript-eslint`, `@types/node`, `@types/express`, `@types/cors`,
+`@types/multer`.
+
 ## Run
 
 ```bash
@@ -95,3 +140,49 @@ server-side to ImgBB, and stores the hosted URL on the pending menu item.
 
 `users` (Better Auth-managed, plural), `menuItems`, `orders`, `transactions`.
 Indexes are ensured at startup (`src/config/database.ts`).
+
+## Deployment
+
+Any Node.js ≥20 host works (e.g. Render, Railway, a VPS):
+
+1. Build: `npm install && npm run build` (compiles TypeScript to `dist/`).
+2. Start: `npm start` (`node dist/server.js`). If your host provides a port,
+   it is read from `PORT`; otherwise `PORT` defaults to 5000 locally.
+   `NODE_ENV=production` in production.
+3. Configure **all** environment variables from the table above in the host's
+   dashboard (never commit `.env`):
+   - `CLIENT_URL` = deployed clients origin (CORS + Stripe redirect URLs)
+   - `AUTH_JWKS_URL` = `https://<clients-domain>/api/auth/jwks`
+   - `AUTH_ISSUER` = deployed clients origin (must match clients `AUTH_JWT_ISSUER`)
+   - `AUTH_AUDIENCE` = same value as clients `AUTH_JWT_AUDIENCE`
+   - `AUTH_JWT_ALGORITHM` = `EdDSA`
+   - `MONGODB_URI`, `MONGODB_DB_NAME` = MongoDB Atlas (see below; same database as the clients)
+   - `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PRICE_ID`, `IMGBB_API_KEY` = server-only secrets
+4. In the [Stripe Dashboard](https://dashboard.stripe.com/webhooks), add a
+   production webhook endpoint pointing at
+   `https://<server-domain>/api/subscriptions/webhook` and copy its signing
+   secret into `STRIPE_WEBHOOK_SECRET`. Locally, `stripe listen --forward-to
+   localhost:5000/api/subscriptions/webhook` does the same thing.
+5. Verify after deploy: `GET /api/health` returns
+   `{ "success": true, "db": "connected" }`, and `GET /api/menu` returns the
+   approved-items payload.
+
+## MongoDB Atlas setup
+
+Both applications must use the **same** Atlas database (Better Auth writes auth
+records there; this server reads/writes the business collections).
+
+1. Create a cluster in [MongoDB Atlas](https://cloud.mongodb.com) (free tier is fine).
+2. **Database user:** under *Database Access*, create a database user with
+   read/write permissions on the application database, and note its password.
+3. **Network access:** under *Network Access*, add your current IP for local
+   development. For deployed servers, allowlist the platform's egress IPs (or
+   `0.0.0.0/0` only if you accept the broader exposure — prefer the narrowest rule that works).
+4. **Connection URI:** under *Database → Connect → Drivers*, copy the SRV URI
+   and set it as `MONGODB_URI` in both `server/.env` and `clients/.env.local`,
+   e.g. `mongodb+srv://<db-user>:<db-password>@<cluster-host>/<db-name>?retryWrites=true&w=majority`.
+   Set `MONGODB_DB_NAME` to the same database name in both apps (e.g. `pizzahub`).
+   The database and collections are created automatically on first write
+   (indexes are ensured at server startup).
+5. Keep Atlas credentials only in environment files / hosting dashboards —
+   never commit them.
