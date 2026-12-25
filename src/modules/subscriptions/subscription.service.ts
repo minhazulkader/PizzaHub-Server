@@ -5,6 +5,7 @@ import { getStripe } from "../../config/stripe.js";
 import { getDb } from "../../config/database.js";
 import { ApiError } from "../../utils/ApiError.js";
 import { isPremium, serializeUser } from "../../utils/helpers.js";
+import { publishToRole, publishToUsers } from "../realtime/events.js";
 
 export const PLANS = {
   free: { id: "free", name: "Free", price: null, features: ["Up to 3 active menu items", "Basic vendor dashboard", "Order management"] },
@@ -15,12 +16,63 @@ export function plansInfo() {
   return { plans: PLANS, premiumConfigured: stripeConfigured };
 }
 
+// Serialize checkout creation per vendor within this process so concurrent
+// requests cannot create multiple active sessions for the same vendor.
+const checkoutChains = new Map<string, Promise<unknown>>();
+function withVendorCheckoutLock<T>(vendorId: string, fn: () => Promise<T>): Promise<T> {
+  const prev = checkoutChains.get(vendorId) ?? Promise.resolve();
+  const run = prev.catch(() => undefined).then(fn);
+  checkoutChains.set(vendorId, run);
+  run.catch(() => undefined).finally(() => {
+    if (checkoutChains.get(vendorId) === run) checkoutChains.delete(vendorId);
+  });
+  return run;
+}
+
 export async function createCheckout(vendor: Document): Promise<{ url: string }> {
+  return withVendorCheckoutLock(vendor._id.toString(), () => createCheckoutLocked(vendor));
+}
+
+async function createCheckoutLocked(vendor: Document): Promise<{ url: string }> {
   const stripe = getStripe();
   if (!stripe || !env.stripePriceId) {
     throw new ApiError(503, "Stripe is not configured yet. Set STRIPE_SECRET_KEY and STRIPE_PRICE_ID (see server README) to enable Premium checkout.");
   }
   if (isPremium(vendor)) throw new ApiError(409, "Your account is already Premium");
+
+  const db = await getDb();
+  const fresh = await db.collection("users").findOne({ _id: vendor._id });
+  if (fresh && isPremium(fresh)) throw new ApiError(409, "Your account is already Premium");
+
+  // Resolve any existing pending session before creating a replacement:
+  // expire it if still open, refuse if it cannot be safely resolved.
+  const pending = await db.collection("transactions").findOne(
+    { vendorId: vendor._id.toString(), status: "pending" },
+    { sort: { createdAt: -1 } }
+  );
+  if (pending?.stripeSessionId) {
+    let existing: Stripe.Checkout.Session;
+    try {
+      existing = await stripe.checkout.sessions.retrieve(pending.stripeSessionId);
+    } catch {
+      throw new ApiError(502, "Could not verify your existing checkout session. Please try again shortly.");
+    }
+    if (existing.status === "open") {
+      try {
+        await stripe.checkout.sessions.expire(existing.id);
+      } catch {
+        throw new ApiError(502, "Could not expire your previous checkout session. Please try again shortly.");
+      }
+    } else if (existing.status === "complete") {
+      throw new ApiError(
+        409,
+        existing.payment_status === "paid"
+          ? "Your Premium payment is being confirmed. Please refresh in a moment."
+          : "Your previous checkout is still processing. Please try again shortly."
+      );
+    }
+    // status "expired" falls through: safe to create a replacement session.
+  }
 
   let price: Stripe.Price;
   try {
@@ -43,7 +95,6 @@ export async function createCheckout(vendor: Document): Promise<{ url: string }>
   if (!session.url) throw new ApiError(502, "Stripe did not return a checkout URL");
 
   // Pending record; the verified webhook flips it to paid (idempotent upsert).
-  const db = await getDb();
   await db.collection("transactions").updateOne(
     { stripeSessionId: session.id },
     {
@@ -80,6 +131,12 @@ export function serializeVendor(doc: Document) {
  */
 export async function applyStripeEvent(event: Stripe.Event): Promise<void> {
   const db = await getDb();
+  const custIdOf = (c: unknown): string | undefined =>
+    typeof c === "string" ? c : (c as { id?: string } | null)?.id;
+  const findByCustomer = async (c: unknown) => {
+    const id = custIdOf(c);
+    return id ? db.collection("users").findOne({ stripeCustomerId: id }) : null;
+  };
   const obj = event.data.object as Stripe.Checkout.Session & Stripe.Subscription & Stripe.Invoice;
 
   const activatePremium = async (vendorId: string, patch: Record<string, unknown>) => {
@@ -88,6 +145,7 @@ export async function applyStripeEvent(event: Stripe.Event): Promise<void> {
     await db.collection("users").updateOne(filter, {
       $set: { subscriptionPlan: "premium", ...patch, updatedAt: new Date() },
     });
+    publishToUsers([vendorId], "subscription.updated", { plan: "premium" });
   };
   const downgrade = async (vendorId: string) => {
     const oid = ObjectId.isValid(vendorId) ? new ObjectId(vendorId) : null;
@@ -95,6 +153,7 @@ export async function applyStripeEvent(event: Stripe.Event): Promise<void> {
     await db.collection("users").updateOne(filter, {
       $set: { subscriptionPlan: "free", updatedAt: new Date() },
     });
+    publishToUsers([vendorId], "subscription.updated", { plan: "free" });
   };
 
   switch (event.type) {
@@ -122,6 +181,7 @@ export async function applyStripeEvent(event: Stripe.Event): Promise<void> {
         { upsert: true }
       );
       if (paid) {
+        publishToRole("admin", "transaction.created", { vendorId, sessionId: session.id });
         let expiresAt: Date | null = null;
         const subId = typeof session.subscription === "string" ? session.subscription : session.subscription?.id;
         const stripe = getStripe();
@@ -139,16 +199,40 @@ export async function applyStripeEvent(event: Stripe.Event): Promise<void> {
       }
       break;
     }
+    case "checkout.session.expired": {
+      const session = obj as Stripe.Checkout.Session;
+      if (session.id) {
+        // Only an unpaid pending transaction expires; paid records and the
+        // vendor's plan are never touched by an expired old session.
+        await db.collection("transactions").updateOne(
+          { stripeSessionId: session.id, status: "pending" },
+          { $set: { status: "expired", lastStripeEventId: event.id, updatedAt: new Date() } }
+        );
+      }
+      break;
+    }
     case "customer.subscription.updated": {
       const sub = obj as Stripe.Subscription;
       const vendorId = sub.metadata?.vendorId ??
-        (await db.collection("users").findOne({ stripeCustomerId: sub.customer as string }))?._id?.toString();
+        (await findByCustomer(sub.customer))?._id?.toString();
       if (!vendorId) return;
-      const active = sub.status === "active" || sub.status === "trialing";
-      const end = (sub as Stripe.Subscription & { current_period_end?: number }).current_period_end;
+      // Apply the authoritative current state from Stripe, not the event
+      // payload, so stale/out-of-order events cannot reactivate a canceled
+      // subscription. Verification failure throws (webhook 503 -> Stripe
+      // retries) rather than applying possibly-stale state.
+      const stripe = getStripe();
+      if (!stripe) throw new ApiError(503, "Stripe configuration unavailable");
+      let fresh: Stripe.Subscription;
+      try {
+        fresh = await stripe.subscriptions.retrieve(sub.id);
+      } catch {
+        throw new ApiError(503, "Could not verify subscription state with Stripe");
+      }
+      const active = fresh.status === "active" || fresh.status === "trialing";
+      const end = (fresh as Stripe.Subscription & { current_period_end?: number }).current_period_end;
       if (active) {
         await activatePremium(vendorId, { subscriptionExpiresAt: end ? new Date(end * 1000) : null });
-      } else if (["canceled", "unpaid", "incomplete_expired", "past_due"].includes(sub.status)) {
+      } else if (["canceled", "unpaid", "incomplete_expired", "past_due"].includes(fresh.status)) {
         await downgrade(vendorId);
       }
       break;
@@ -156,14 +240,32 @@ export async function applyStripeEvent(event: Stripe.Event): Promise<void> {
     case "customer.subscription.deleted": {
       const sub = obj as Stripe.Subscription;
       const vendorId = sub.metadata?.vendorId ??
-        (await db.collection("users").findOne({ stripeCustomerId: sub.customer as string }))?._id?.toString();
-      if (vendorId) await downgrade(vendorId);
+        (await findByCustomer(sub.customer))?._id?.toString();
+      if (!vendorId) return;
+      const stripe = getStripe();
+      if (!stripe) throw new ApiError(503, "Stripe configuration unavailable");
+      try {
+        const fresh = await stripe.subscriptions.retrieve(sub.id);
+        if (fresh.status === "active" || fresh.status === "trialing") {
+          const end = (fresh as Stripe.Subscription & { current_period_end?: number }).current_period_end;
+          await activatePremium(vendorId, { subscriptionExpiresAt: end ? new Date(end * 1000) : null });
+        } else {
+          await downgrade(vendorId);
+        }
+      } catch (err) {
+        const code = (err as { code?: string; raw?: { code?: string } }).code ?? (err as { raw?: { code?: string } }).raw?.code;
+        if (code === "resource_missing") {
+          await downgrade(vendorId);
+        } else {
+          throw new ApiError(503, "Could not verify subscription state with Stripe");
+        }
+      }
       break;
     }
     case "invoice.payment_failed": {
       const invoice = obj as unknown as { customer?: string | { id: string }; subscription_details?: { metadata?: Record<string, string> } | null; subscription?: string | { id: string } };
       const vendorId = invoice.subscription_details?.metadata?.vendorId ??
-        (await db.collection("users").findOne({ stripeCustomerId: invoice.customer as string }))?._id?.toString();
+        (await findByCustomer(invoice.customer))?._id?.toString();
       if (vendorId) {
         // Record failure but do not activate anything; subscription.updated governs plan state.
         await db.collection("transactions").updateOne(
@@ -176,7 +278,7 @@ export async function applyStripeEvent(event: Stripe.Event): Promise<void> {
     case "invoice.paid": {
       const invoice = obj as unknown as { customer?: string | { id: string }; subscription_details?: { metadata?: Record<string, string> } | null; subscription?: string | { id: string } };
       const vendorId = invoice.subscription_details?.metadata?.vendorId ??
-        (await db.collection("users").findOne({ stripeCustomerId: invoice.customer as string }))?._id?.toString();
+        (await findByCustomer(invoice.customer))?._id?.toString();
       const subId = typeof invoice.subscription === "string" ? invoice.subscription : invoice.subscription?.id;
       const stripe = getStripe();
       if (vendorId && subId && stripe) {

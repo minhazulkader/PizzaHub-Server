@@ -8,6 +8,14 @@ export const listPublic = asyncHandler(async (req: Request, res: Response) => {
   sendSuccess(res, await service.listPublic(req.validated as service.PublicQuery));
 });
 
+export const listRestaurants = asyncHandler(async (req: Request, res: Response) => {
+  sendSuccess(res, await service.listRestaurants(req.validated as { search?: string; page: number; limit: number }));
+});
+
+export const getRestaurant = asyncHandler(async (req: Request, res: Response) => {
+  sendSuccess(res, await service.getRestaurant(req.params.vendorId as string));
+});
+
 export const featured = asyncHandler(async (_req: Request, res: Response) => {
   const data = await service.listPublic({ sortBy: "createdAt", sortOrder: "desc", page: 1, limit: 6 });
   sendSuccess(res, data.items);

@@ -111,6 +111,7 @@ Base: `/api`
 | POST | `/subscriptions/webhook` | Stripe (raw-body signature verified) |
 | GET | `/transactions/mine` | vendor |
 | GET | `/transactions` | admin (read-only) |
+| GET | `/events` | SSE stream (Bearer JWT; anonymous receives public menu changes only) |
 
 ## Advanced search (Challenge 1)
 
@@ -160,9 +161,13 @@ Any Node.js ≥20 host works (e.g. Render, Railway, a VPS):
    - `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PRICE_ID`, `IMGBB_API_KEY` = server-only secrets
 4. In the [Stripe Dashboard](https://dashboard.stripe.com/webhooks), add a
    production webhook endpoint pointing at
-   `https://<server-domain>/api/subscriptions/webhook` and copy its signing
-   secret into `STRIPE_WEBHOOK_SECRET`. Locally, `stripe listen --forward-to
-   localhost:5000/api/subscriptions/webhook` does the same thing.
+   `https://<server-domain>/api/subscriptions/webhook` (subscribe to
+   `checkout.session.completed`, `checkout.session.async_payment_succeeded`,
+   `checkout.session.expired`, `customer.subscription.updated`,
+   `customer.subscription.deleted`, `invoice.paid`, `invoice.payment_failed`)
+   and copy its signing secret into `STRIPE_WEBHOOK_SECRET`. Locally,
+   `stripe listen --all-snapshot --forward-to localhost:5000/api/subscriptions/webhook`
+   does the same thing.
 5. Verify after deploy: `GET /api/health` returns
    `{ "success": true, "db": "connected" }`, and `GET /api/menu` returns the
    approved-items payload.

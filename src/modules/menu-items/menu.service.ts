@@ -3,6 +3,7 @@ import { getDb } from "../../config/database.js";
 import { ApiError } from "../../utils/ApiError.js";
 import { escapeRegex, isPremium, serialize, toObjectId } from "../../utils/helpers.js";
 import { uploadToImgBB } from "../../utils/imgbb.js";
+import { publishPublic, publishToRole, publishToUsers } from "../realtime/events.js";
 
 export const CATEGORIES = [
   "Classic Pizzas",
@@ -42,7 +43,7 @@ async function enrich(items: Document[]): Promise<Record<string, unknown>[]> {
 }
 
 export interface PublicQuery {
-  search?: string; category?: string; location?: string;
+  search?: string; category?: string; location?: string; vendorId?: string;
   sortBy: "price" | "createdAt"; sortOrder: "asc" | "desc";
   page: number; limit: number;
 }
@@ -57,6 +58,7 @@ export async function listPublic(q: PublicQuery) {
   }
   if (q.category) filter.category = new RegExp(`^${escapeRegex(q.category)}$`, "i");
   if (q.location) filter.location = new RegExp(escapeRegex(q.location), "i");
+  if (q.vendorId) filter.vendorId = q.vendorId;
   const sort: Record<string, 1 | -1> = { [q.sortBy]: q.sortOrder === "asc" ? 1 : -1 };
   const total = await db.collection("menuItems").countDocuments(filter);
   const items = await db.collection("menuItems")
@@ -65,13 +67,97 @@ export async function listPublic(q: PublicQuery) {
   return { items: await enrich(items), total, page: q.page, limit: q.limit, totalPages: Math.max(1, Math.ceil(total / q.limit)) };
 }
 
+/** Public restaurant discovery: only vendors with at least one approved item. */
+export async function listRestaurants(query: { search?: string; page: number; limit: number }) {
+  const db = await getDb();
+  const itemFilter: Record<string, unknown> = { status: "approved" };
+  if (query.search) {
+    const rx = new RegExp(escapeRegex(query.search), "i");
+    const [itemMatches, userMatches] = await Promise.all([
+      db.collection("menuItems").distinct("vendorId", { status: "approved", $or: [{ itemName: rx }, { description: rx }, { category: rx }] }),
+      db.collection("users").find({ role: "vendor", $or: [{ businessName: rx }, { name: rx }, { location: rx }, { description: rx }] }).project({ _id: 1 }).toArray(),
+    ]);
+    const ids = new Set<string>([
+      ...itemMatches.map(String),
+      ...userMatches.map((u) => u._id.toString()),
+    ]);
+    if (ids.size === 0) return { restaurants: [], total: 0, page: query.page, limit: query.limit, totalPages: 1 };
+    itemFilter.vendorId = { $in: [...ids] };
+  }
+  const groups = await db.collection("menuItems").aggregate([
+    { $match: itemFilter },
+    {
+      $group: {
+        _id: "$vendorId",
+        itemCount: { $sum: 1 },
+        firstImage: { $first: { $arrayElemAt: ["$images", 0] } },
+        sampleItems: { $push: "$itemName" },
+      },
+    },
+  ]).toArray();
+  const ids = groups.map((g) => String(g._id));
+  const users = await db.collection("users").find({
+    _id: { $in: ids.flatMap((id) => (ObjectId.isValid(id) ? [new ObjectId(id)] : [])) },
+  }).toArray();
+  const byId = new Map(users.map((u) => [u._id.toString(), u]));
+  const missing = ids.filter((id) => !byId.has(id));
+  if (missing.length) {
+    const extra = await db.collection("users").find({ _id: { $in: missing as never } }).toArray();
+    for (const u of extra) byId.set(u._id.toString(), u);
+  }
+  const restaurants = groups
+    .map((g) => {
+      const v = byId.get(String(g._id));
+      if (!v || v.role !== "vendor") return null;
+      return {
+        vendorId: String(g._id),
+        restaurantName: v.businessName || v.name,
+        description: v.description ?? "",
+        location: v.location ?? "",
+        logo: v.restaurantLogo || v.image || null,
+        coverImage: v.coverImage || g.firstImage || null,
+        itemCount: g.itemCount as number,
+        sampleItems: (g.sampleItems as string[]).slice(0, 3),
+      };
+    })
+    .filter((r): r is NonNullable<typeof r> => r !== null)
+    .sort((a, b) => a.restaurantName.localeCompare(b.restaurantName));
+  const total = restaurants.length;
+  const pageItems = restaurants.slice((query.page - 1) * query.limit, query.page * query.limit);
+  return { restaurants: pageItems, total, page: query.page, limit: query.limit, totalPages: Math.max(1, Math.ceil(total / query.limit)) };
+}
+
+/** Public restaurant detail: profile + that restaurant's approved items only. */
+export async function getRestaurant(vendorId: string) {
+  const db = await getDb();
+  const oid = toObjectId(vendorId);
+  const user =
+    (oid ? await db.collection("users").findOne({ _id: oid, role: "vendor" }) : null) ??
+    (await db.collection("users").findOne({ _id: vendorId as never, role: "vendor" }));
+  if (!user) throw new ApiError(404, "Restaurant not found");
+  const items = await db.collection("menuItems")
+    .find({ vendorId: String(user._id), status: "approved" })
+    .sort({ createdAt: -1 })
+    .toArray();
+  if (items.length === 0) throw new ApiError(404, "Restaurant not found");
+  return {
+    vendorId: String(user._id),
+    restaurantName: user.businessName || user.name,
+    description: user.description ?? "",
+    location: user.location ?? "",
+    logo: user.restaurantLogo || user.image || null,
+    coverImage: user.coverImage || items[0].images?.[0] || null,
+    items: await enrich(items),
+  };
+}
+
 export async function getById(id: string, viewer?: Document): Promise<Record<string, unknown>> {
   const oid = toObjectId(id);
   if (!oid) throw new ApiError(404, "Menu item not found");
   const db = await getDb();
   const item = await db.collection("menuItems").findOne({ _id: oid });
   if (!item) throw new ApiError(404, "Menu item not found");
-  const isOwner = viewer && String(item.vendorId) === viewer._id.toString();
+  const isOwner = viewer?._id ? String(item.vendorId) === viewer._id.toString() : false;
   const isAdmin = viewer?.role === "admin";
   if (item.status !== "approved" && !isOwner && !isAdmin) throw new ApiError(404, "Menu item not found");
   const [enriched] = await enrich([item]);
@@ -108,6 +194,8 @@ export async function createItem(vendor: Document, input: CreateInput, file: Exp
     updatedAt: new Date(),
   };
   const result = await db.collection("menuItems").insertOne(doc);
+  publishToRole("admin", "menu.created", { itemId: String(result.insertedId), vendorId: doc.vendorId });
+  publishToUsers([doc.vendorId], "menu.updated", { itemId: String(result.insertedId) });
   const [created] = await enrich([{ ...doc, _id: result.insertedId }]);
   return created;
 }
@@ -147,6 +235,11 @@ export async function updateItem(vendorId: string, id: string, patch: Partial<Cr
   // Editing an approved item sends it back for re-moderation.
   if (changed && item.status === "approved") update.status = "pending";
   await db.collection("menuItems").updateOne({ _id: item._id }, { $set: update });
+  publishToRole("admin", "menu.updated", { itemId: String(item._id), vendorId });
+  publishToUsers([vendorId], "menu.updated", { itemId: String(item._id) });
+  if (update.status === "pending" && item.status === "approved") {
+    publishPublic("menu.changed", { itemId: String(item._id) });
+  }
   const fresh = await db.collection("menuItems").findOne({ _id: item._id });
   const [updated] = await enrich(fresh ? [fresh] : []);
   return updated;
@@ -156,6 +249,9 @@ export async function deleteItem(vendorId: string, id: string) {
   const item = await getOwned(id, vendorId);
   const db = await getDb();
   await db.collection("menuItems").deleteOne({ _id: item._id });
+  publishToRole("admin", "menu.deleted", { itemId: id, vendorId });
+  publishToUsers([vendorId], "menu.updated", { itemId: id });
+  publishPublic("menu.changed", { itemId: id });
   return { deletedId: id };
 }
 
@@ -190,6 +286,9 @@ export async function setStatus(id: string, status: MenuStatus) {
     }
   }
   await db.collection("menuItems").updateOne({ _id: oid }, { $set: { status, updatedAt: new Date() } });
+  publishToUsers([String(item.vendorId)], "menu.status", { itemId: id, status });
+  publishToRole("admin", "menu.updated", { itemId: id, vendorId: String(item.vendorId) });
+  publishPublic("menu.changed", { itemId: id });
   return getById(id, { role: "admin" } as Document);
 }
 
@@ -199,6 +298,8 @@ export async function deleteAny(id: string) {
   const db = await getDb();
   const result = await db.collection("menuItems").deleteOne({ _id: oid });
   if (result.deletedCount === 0) throw new ApiError(404, "Menu item not found");
+  publishToRole("admin", "menu.deleted", { itemId: id });
+  publishPublic("menu.changed", { itemId: id });
   return { deletedId: id };
 }
 

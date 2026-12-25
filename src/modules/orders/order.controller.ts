@@ -6,6 +6,9 @@ import * as service from "./order.service.js";
 export const createOrder = asyncHandler(async (req: Request, res: Response) => {
   sendSuccess(res, await service.createOrder(req.user!, req.body), 201, "Order placed successfully");
 });
+export const createOrders = asyncHandler(async (req: Request, res: Response) => {
+  sendSuccess(res, await service.createOrders(req.user!, req.body), 201, "Orders placed successfully");
+});
 export const myOrders = asyncHandler(async (req: Request, res: Response) => {
   sendSuccess(res, await service.listForCustomer(req.userId!));
 });

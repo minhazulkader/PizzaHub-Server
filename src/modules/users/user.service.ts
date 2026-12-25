@@ -2,8 +2,9 @@ import { ObjectId, type Document } from "mongodb";
 import { getDb } from "../../config/database.js";
 import { ApiError } from "../../utils/ApiError.js";
 import { escapeRegex, serializeUser, toObjectId } from "../../utils/helpers.js";
+import { closeUserConnections, publishPublic, publishToRole, publishToUsers } from "../realtime/events.js";
 
-const EDITABLE = ["name", "image", "businessName", "location", "description", "phone"] as const;
+const EDITABLE = ["name", "image", "businessName", "location", "description", "phone", "restaurantLogo", "coverImage"] as const;
 
 export async function getMe(userId: string): Promise<Document> {
   const db = await getDb();
@@ -23,6 +24,38 @@ export async function updateMe(userId: string, patch: Record<string, unknown>): 
   if (Object.keys(update).length === 0) throw new ApiError(422, "No editable fields provided");
   const database = await getDb();
   await database.collection("users").updateOne({ _id: db._id }, { $set: { ...update, updatedAt: new Date() } });
+  publishToUsers([userId], "user.updated", {});
+  publishToRole("admin", "user.updated", {});
+  if (["businessName", "location", "description", "restaurantLogo", "coverImage"].some((k) => update[k] !== undefined)) {
+    publishPublic("menu.changed", {});
+  }
+  return getMe(userId);
+}
+
+/** Persist a server-uploaded (ImgBB) profile image URL for the user. */
+export async function setUserImage(userId: string, imageUrl: string): Promise<Document> {
+  const user = await getMe(userId);
+  const database = await getDb();
+  await database.collection("users").updateOne(
+    { _id: user._id },
+    { $set: { image: imageUrl, updatedAt: new Date() } }
+  );
+  publishToUsers([userId], "user.updated", {});
+  return getMe(userId);
+}
+
+/** Persist a server-uploaded (ImgBB) restaurant logo or cover URL. */
+export async function setRestaurantImage(userId: string, kind: "logo" | "cover", imageUrl: string): Promise<Document> {
+  const user = await getMe(userId);
+  const database = await getDb();
+  const field = kind === "logo" ? "restaurantLogo" : "coverImage";
+  await database.collection("users").updateOne(
+    { _id: user._id },
+    { $set: { [field]: imageUrl, updatedAt: new Date() } }
+  );
+  publishToUsers([userId], "user.updated", {});
+  publishToRole("admin", "user.updated", {});
+  publishPublic("menu.changed", {});
   return getMe(userId);
 }
 
@@ -71,6 +104,9 @@ export async function setBlocked(actor: Document, targetId: string, blocked: boo
   if (!target) throw new ApiError(404, "User not found");
   if (target.role === "admin") throw new ApiError(403, "Admin accounts cannot be blocked");
   await db.collection("users").updateOne({ _id: oid }, { $set: { isBlocked: blocked, updatedAt: new Date() } });
+  publishToUsers([targetId], blocked ? "user.blocked" : "user.unblocked", {});
+  publishToRole("admin", "user.updated", {});
+  if (blocked) closeUserConnections(targetId);
   return getMe(targetId);
 }
 

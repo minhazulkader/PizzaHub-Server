@@ -13,6 +13,7 @@ const publicQuery = z.object({
   search: z.string().max(120).optional(),
   category: z.string().max(80).optional(),
   location: z.string().max(120).optional(),
+  vendorId: z.string().max(64).optional(),
   sortBy: z.enum(["price", "createdAt"]).default("createdAt"),
   sortOrder: z.enum(["asc", "desc"]).default("desc"),
   page: z.coerce.number().int().min(1).default(1),
@@ -29,6 +30,12 @@ const itemFields = {
 
 router.get("/", validate(publicQuery, "query"), c.listPublic);
 router.get("/featured", c.featured);
+router.get("/restaurants", validate(z.object({
+  search: z.string().max(120).optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(50).default(12),
+}), "query"), c.listRestaurants);
+router.get("/restaurants/:vendorId", c.getRestaurant);
 router.get("/stats/vendor", authenticate, authorize("vendor"), c.vendorStats);
 router.get("/mine", authenticate, authorize("vendor"), c.listMine);
 router.post("/", authenticate, authorize("vendor"), uploadImage.single("image"), validate(z.object(itemFields)), c.createItem);
