@@ -7,9 +7,16 @@ import { ApiError } from "../../utils/ApiError.js";
 import { isPremium, serializeUser } from "../../utils/helpers.js";
 import { publishToRole, publishToUsers } from "../realtime/events.js";
 
+/** The one configured Premium price: $70 USD, one-time payment (7000 cents). */
+export const PREMIUM_EXPECTED = { amountTotal: 7000, currency: "usd", priceLabel: "$70 USD", billingLabel: "One-time payment" } as const;
+
 export const PLANS = {
   free: { id: "free", name: "Free", price: null, features: ["Up to 3 active menu items", "Basic vendor dashboard", "Order management"] },
-  premium: { id: "premium", name: "Premium", features: ["Unlimited active menu items", "Premium vendor badge", "Featured menu placement", "All Free features"] },
+  premium: {
+    id: "premium", name: "Premium",
+    price: PREMIUM_EXPECTED.priceLabel, amount: PREMIUM_EXPECTED.amountTotal, currency: "USD", billing: PREMIUM_EXPECTED.billingLabel,
+    features: ["Unlimited active menu items", "Premium vendor badge", "Featured menu placement", "All Free features"],
+  },
 };
 
 export function plansInfo() {
@@ -80,17 +87,23 @@ async function createCheckoutLocked(vendor: Document): Promise<{ url: string }> 
   } catch {
     throw new ApiError(503, "Configured Stripe Price ID is invalid");
   }
-  const isRecurring = price.type === "recurring";
+  // The configured Price must be exactly the expected $70 USD one-time price;
+  // anything else (recurring, wrong amount/currency) is a configuration error,
+  // never silently charged. Mode/amount/currency are never client-supplied.
+  if (
+    price.type !== "one_time" ||
+    price.unit_amount !== PREMIUM_EXPECTED.amountTotal ||
+    (price.currency ?? "").toLowerCase() !== PREMIUM_EXPECTED.currency
+  ) {
+    throw new ApiError(503, "Configured Stripe Price does not match the expected $70 USD one-time Premium price");
+  }
   const session = await stripe.checkout.sessions.create({
-    mode: isRecurring ? "subscription" : "payment",
+    mode: "payment",
     line_items: [{ price: env.stripePriceId, quantity: 1 }],
     customer_email: (vendor.email as string) || undefined,
     success_url: `${env.clientUrl}/payment/success?session_id={CHECKOUT_SESSION_ID}`,
     cancel_url: `${env.clientUrl}/payment/cancel`,
     metadata: { vendorId: vendor._id.toString(), plan: "premium" },
-    ...(isRecurring
-      ? { subscription_data: { metadata: { vendorId: vendor._id.toString(), plan: "premium" } } }
-      : {}),
   });
   if (!session.url) throw new ApiError(502, "Stripe did not return a checkout URL");
 
@@ -142,6 +155,10 @@ export async function applyStripeEvent(event: Stripe.Event): Promise<void> {
   const activatePremium = async (vendorId: string, patch: Record<string, unknown>) => {
     const oid = ObjectId.isValid(vendorId) ? new ObjectId(vendorId) : null;
     const filter = oid ? { _id: oid } : { _id: vendorId as never };
+    // Premium is a vendor-only benefit: never activate it on a missing user
+    // or a customer/admin account, whatever the event metadata claims.
+    const target = await db.collection("users").findOne(filter);
+    if (!target || target.role !== "vendor") return;
     await db.collection("users").updateOne(filter, {
       $set: { subscriptionPlan: "premium", ...patch, updatedAt: new Date() },
     });
@@ -162,7 +179,15 @@ export async function applyStripeEvent(event: Stripe.Event): Promise<void> {
       const session = obj as Stripe.Checkout.Session;
       const vendorId = session.metadata?.vendorId;
       if (!vendorId || !session.id) return;
-      const paid = session.payment_status === "paid" || event.type === "checkout.session.async_payment_succeeded";
+      // One-time $70 USD only: wrong mode/amount/currency never activates,
+      // even with a valid signature and vendor metadata.
+      const validPrice =
+        session.mode === "payment" &&
+        session.amount_total === PREMIUM_EXPECTED.amountTotal &&
+        (session.currency ?? "").toLowerCase() === PREMIUM_EXPECTED.currency;
+      const paid =
+        validPrice &&
+        (session.payment_status === "paid" || event.type === "checkout.session.async_payment_succeeded");
       await db.collection("transactions").updateOne(
         { stripeSessionId: session.id },
         {
