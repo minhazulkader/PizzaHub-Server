@@ -67,6 +67,32 @@ export async function listPublic(q: PublicQuery) {
   return { items: await enrich(items), total, page: q.page, limit: q.limit, totalPages: Math.max(1, Math.ceil(total / q.limit)) };
 }
 
+/**
+ * Homepage featured picks: exactly one product per category, in CATEGORIES
+ * order. Selection rule per category: the newest approved item that has a
+ * usable image (falling back to the newest approved item overall in that
+ * category). Six small indexed lookups in parallel + one batched vendor
+ * enrichment — no N+1, and moderation changes are reflected immediately
+ * because only status=approved items are ever picked.
+ */
+export async function listFeatured() {
+  const db = await getDb();
+  const perCategory = await Promise.all(
+    CATEGORIES.map(async (category) => {
+      const items = await db
+        .collection("menuItems")
+        .find({ status: "approved", category: new RegExp(`^${escapeRegex(category)}$`, "i") })
+        .sort({ createdAt: -1 })
+        .limit(10)
+        .toArray();
+      return items.find((i) => Array.isArray(i.images) && typeof i.images[0] === "string" && i.images[0].length > 0) ?? items[0] ?? null;
+    }),
+  );
+  const picked: Document[] = [];
+  for (const i of perCategory) if (i) picked.push(i);
+  return enrich(picked);
+}
+
 /** Public restaurant discovery: only vendors with at least one approved item. */
 export async function listRestaurants(query: { search?: string; page: number; limit: number }) {
   const db = await getDb();

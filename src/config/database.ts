@@ -38,6 +38,8 @@ export async function initIndexes(): Promise<void> {
     database.collection("users").createIndex({ role: 1 }),
     database.collection("menuItems").createIndex({ vendorId: 1, status: 1 }),
     database.collection("menuItems").createIndex({ status: 1, category: 1, location: 1 }),
+    database.collection("menuItems").createIndex({ status: 1, category: 1, createdAt: -1 }),
+    database.collection("menuItems").createIndex({ status: 1, createdAt: -1 }),
     database.collection("menuItems").createIndex({ status: 1, price: 1 }),
     database.collection("orders").createIndex({ customerId: 1, createdAt: -1 }),
     database.collection("orders").createIndex({ vendorId: 1, status: 1 }),

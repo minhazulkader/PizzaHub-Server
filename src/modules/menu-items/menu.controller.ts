@@ -17,8 +17,7 @@ export const getRestaurant = asyncHandler(async (req: Request, res: Response) =>
 });
 
 export const featured = asyncHandler(async (_req: Request, res: Response) => {
-  const data = await service.listPublic({ sortBy: "createdAt", sortOrder: "desc", page: 1, limit: 6 });
-  sendSuccess(res, data.items);
+  sendSuccess(res, await service.listFeatured());
 });
 
 export const getById = asyncHandler(async (req: Request, res: Response) => {
